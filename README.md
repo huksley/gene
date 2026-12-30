@@ -182,13 +182,14 @@ In-Review issue to that state — with a comment — as soon as its change reque
 merges, instead of waiting for a human to drag it across. Left unset, merge→Done
 stays a manual step (the default).
 
-**Stalled Claude Code calls moved to Blocked** `claude -p` exits `0` even if its connection
+**Unfinished runs moved to Blocked** `claude -p` exits `0` even if its connection
 to the model API drops mid-stream or it dies before emitting a final result. The
 daemon detects both (a transient-transport signature in the stream, or a missing
 success result), retries within the agent's retry budget, and — if it still didn't
 finish — posts a "I stopped before finishing — reply to resume" comment and moves
-the issue to **Blocked** rather than letting it stall silently In Progress. The
-worktree is preserved, so a reply resumes from where it left off.
+the issue to **Blocked** rather than letting it stall silently In Progress. A run that
+keeps crashing or timing out ends the same way. The worktree is preserved, so a reply
+resumes from where it left off.
 
 **Usage limits pause a run, they don't fail it** When Claude refuses a run because your
 subscription is out of usage (the 5-hour or weekly limit), the ticket shows as `LIMITED`

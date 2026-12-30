@@ -260,7 +260,9 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
 
   let view: "dashboard" | "detail" = "dashboard";
   let detailId = "";
-  let selectedIndex = -1;
+  // The selected ticket, by id rather than row: rows reorder as runs start and finish,
+  // and the highlight must stay on the ticket the operator picked.
+  let selectedId: string | null = null;
   let sortMode: SortMode = "status";
   let hideDone = false; // done tickets are shown by default; `d` toggles them off
   let onlyPrograms = false; // all rows shown by default; Shift+P filters to ⟳ programs only
@@ -364,7 +366,7 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
           : removeArmedId
             ? `Press R again within 2s to remove ${removeArmedId} from ${snapshot.daemon.label} — drops the label so it stops picking it up`
             : undefined;
-      dashboard.render(merged, { selectedIndex, frame, now, sort: sortMode, hideDone, onlyPrograms, notice });
+      dashboard.render(merged, { selectedId, frame, now, sort: sortMode, hideDone, onlyPrograms, notice });
     } else {
       dashboard.root.visible = false;
       detail.root.visible = true;
@@ -456,13 +458,15 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
     paint();
   };
 
+  /** The selected ticket, or null when there is none or its row isn't shown (filtered out). */
+  const selected = (): string | null =>
+    selectedId !== null && dashboard.getOrderedIds().includes(selectedId) ? selectedId : null;
+
   const moveSelection = (delta: number): void => {
-    const count = dashboard.getOrderedIds().length;
-    if (count === 0) {
-      selectedIndex = -1;
-      return;
-    }
-    selectedIndex = selectedIndex < 0 ? (delta > 0 ? 0 : count - 1) : Math.min(count - 1, Math.max(0, selectedIndex + delta));
+    const ids = dashboard.getOrderedIds();
+    const current = selectedId === null ? -1 : ids.indexOf(selectedId);
+    const next = current < 0 ? (delta > 0 ? 0 : ids.length - 1) : Math.min(ids.length - 1, Math.max(0, current + delta));
+    selectedId = ids[next] ?? null;
   };
 
   /** (Re)load a ticket's persisted history into the detail body; newest token wins. */
@@ -484,15 +488,15 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
   };
 
   const openDetail = (): void => {
-    const ids = dashboard.getOrderedIds();
-    if (selectedIndex < 0 || selectedIndex >= ids.length) {
+    const id = selected();
+    if (!id) {
       return;
     }
     // Leaving the dashboard cancels a pending remove-arm — otherwise it would survive the
     // detail round-trip (open → escape) and let a single Shift+R back on the dashboard
     // confirm removal without a fresh double-press.
     removeArmedId = null;
-    detailId = ids[selectedIndex];
+    detailId = id;
     view = "detail";
     detail.open(detailId);
     loadDetailHistory(detailId);
@@ -646,11 +650,10 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
     if (removeBusyId) {
       return;
     }
-    const ids = dashboard.getOrderedIds();
-    if (selectedIndex < 0 || selectedIndex >= ids.length) {
+    const id = selected();
+    if (!id) {
       return;
     }
-    const id = ids[selectedIndex];
     const now = Date.now();
     if (removeArmedId === id && now - removeArmedAt <= 2000) {
       removeArmedId = null;
@@ -676,12 +679,14 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
       // `removed` event so buildHistorySeed keeps it hidden after a restart). A failed
       // removal (returns false) leaves the ticket in Gene, so its row stays on the board.
       if (await options.removeFromGene(id)) {
+        // The highlight moves on to the row that takes the removed one's place.
+        const row = dashboard.getOrderedIds().indexOf(id);
         removedIds.add(id);
-        // The removed row drops out of getOrderedIds(); keep the highlight in range so it
-        // doesn't silently point at the ticket that shifted up (mirrors the s/d handlers).
         paint();
-        const count = dashboard.getOrderedIds().length;
-        selectedIndex = count === 0 ? -1 : Math.min(selectedIndex, count - 1);
+        if (selectedId === id) {
+          const ids = dashboard.getOrderedIds();
+          selectedId = ids[Math.min(Math.max(row, 0), ids.length - 1)] ?? null;
+        }
       }
     } catch (error) {
       logger.error("remove from Gene failed:", error instanceof Error ? error.message : error);
@@ -696,11 +701,10 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
    * within 2s confirms (mirrors armRemove). Toasts and no-ops on a non-program row.
    */
   const armFireProgram = (): void => {
-    const ids = dashboard.getOrderedIds();
-    if (selectedIndex < 0 || selectedIndex >= ids.length) {
+    const id = selected();
+    if (!id) {
       return;
     }
-    const id = ids[selectedIndex];
     // Look the row up in the SAME merged set the dashboard renders (live agents +
     // history seed), since getOrderedIds() is built from that — snapshot.agents alone
     // would miss a program row reconstructed from the log before the first scan.
@@ -884,34 +888,20 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
         openDetail();
         paint();
         return;
-      case "s": {
-        // Cycle the sort, keeping the same ticket selected across the re-order.
-        const ids = dashboard.getOrderedIds();
-        const selId = selectedIndex >= 0 && selectedIndex < ids.length ? ids[selectedIndex] : null;
+      case "s":
         sortMode = nextSortMode(sortMode);
-        paint(); // re-sorts the table and refreshes getOrderedIds()
-        if (selId) {
-          selectedIndex = dashboard.getOrderedIds().indexOf(selId);
-        }
         paint();
         return;
-      }
-      case "d": {
+      case "d":
         // Hiding Done needs a configured Done state to match rows against; with none,
         // the footer hides the toggle, so the key is a no-op too (rather than flipping
         // an invisible flag that filters nothing).
         if (!snapshot.daemon.doneState) {
           return;
         }
-        // Toggle finished tickets, keeping the same ticket selected if it survives the filter.
-        const ids = dashboard.getOrderedIds();
-        const selId = selectedIndex >= 0 && selectedIndex < ids.length ? ids[selectedIndex] : null;
         hideDone = !hideDone;
-        paint(); // re-filters the table and refreshes getOrderedIds()
-        selectedIndex = selId ? dashboard.getOrderedIds().indexOf(selId) : -1;
         paint();
         return;
-      }
       case "g":
         // Fire (or restart) the selected program now; double-press within 2s confirms.
         // No-op with a toast on a non-program row.
@@ -920,13 +910,7 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
         return;
       case "p":
         if (key.shift) {
-          // Shift+P toggles the ⟳ programs-only filter, keeping the same ticket selected
-          // if it survives the filter (mirrors the s/d handlers).
-          const ids = dashboard.getOrderedIds();
-          const selId = selectedIndex >= 0 && selectedIndex < ids.length ? ids[selectedIndex] : null;
-          onlyPrograms = !onlyPrograms;
-          paint(); // re-filters the table and refreshes getOrderedIds()
-          selectedIndex = selId ? dashboard.getOrderedIds().indexOf(selId) : -1;
+          onlyPrograms = !onlyPrograms; // Shift+P toggles the ⟳ programs-only filter
           paint();
           return;
         }
@@ -954,7 +938,7 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
         // Also drop the table-row selection and force a clean redraw. paint() alone is
         // incremental, so it can't wipe artifacts left by a resize or a stray write —
         // forceRedraw() clears the back buffer first.
-        selectedIndex = -1;
+        selectedId = null;
         forceRedraw();
         paint();
         return;

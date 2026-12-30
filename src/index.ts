@@ -384,25 +384,28 @@ const processIssue = async (issue: Issue): Promise<boolean> => {
   // An operator retry (`r` in the TUI) re-runs the agent in its existing worktree
   // without waiting for a new comment. A Todo issue is already about to be processed,
   // and a terminal / unwatched state has nothing to resume, so honour it only in the
-  // active, blocked and review states.
+  // active, blocked and review states. A startup resume only continues a ticket still in
+  // the active state: anywhere else, the run or a human moved it on since.
   const retryRequested = takeRetryRequest(issue.identifier);
   const retry =
     retryRequested &&
-    [WATCHED_STATES.active, WATCHED_STATES.blocked, WATCHED_STATES.review].includes(issue.stateName);
+    (retryRequested === "resume"
+      ? issue.stateName === WATCHED_STATES.active
+      : [WATCHED_STATES.active, WATCHED_STATES.blocked, WATCHED_STATES.review].includes(issue.stateName));
   if (retryRequested && !retry) {
     logger.warn(
       `${logger.tag.flow} [${issue.identifier}] retry requested but it's in "${issue.stateName}" — ignoring`
     );
   }
   logger.info(
-    `${logger.tag.flow} [${issue.identifier}] "${issue.title}" → ${retry ? "retry (operator)" : summarizeAction(action)}`
+    `${logger.tag.flow} [${issue.identifier}] "${issue.title}" → ${retry ? `retry (${retryRequested})` : summarizeAction(action)}`
   );
 
   if (!retry && action.kind === "nothing") {
     return false;
   }
 
-  // A retry is explicit operator intent, so it skips the debounce wait.
+  // A retry is explicit intent, so it skips the debounce wait.
   if (!retry && isWithinDebounceWindow(lastActivityIso(issue, comments))) {
     logger.info(`${logger.tag.flow} [${issue.identifier}] debouncing recent activity — will retry next poll`);
     return true;
@@ -427,6 +430,10 @@ const processIssue = async (issue: Issue): Promise<boolean> => {
   const forge = selectForge(target.forge);
 
   if (retry) {
+    // At the cap dispatchAgent only defers, so keep the request for the next scan.
+    if (isAtConcurrencyCap() && !inFlight.has(issue.id)) {
+      requestRetry(issue.identifier, retryRequested);
+    }
     return dispatchAgent(issue, comments, target, forge, "retry");
   }
 
@@ -657,6 +664,8 @@ const dispatchAgent = async (
         await postAuthBlock(issue, result);
       } else if (stalled && !monitor.isCancelled(issue.identifier)) {
         await postStalledBlock(issue, result);
+      } else if (result.exitCode !== 0 && !monitor.isCancelled(issue.identifier) && (await isStillActive(issue))) {
+        await postStalledBlock(issue, result);
       }
       await enforceDraftMode(issue, comments, target, forge);
       await linkChangeRequest(issue, target, forge, workBranch);
@@ -666,6 +675,10 @@ const dispatchAgent = async (
       logger.error(`${logger.tag.flow} [${issue.identifier}] spawn failed:`, message);
       // Close the dispatch in the activity log, or the run reads "dispatched" forever.
       if (!agentStarted) await record(issue, "agent-error", `spawn failed: ${message}`);
+      // Nothing would pick it up again In Progress. (Still in Todo, the next scan retries.)
+      if (!monitor.isCancelled(issue.identifier) && (await isStillActive(issue))) {
+        await postSpawnFailedBlock(issue, message);
+      }
     })
     .finally(() => {
       inFlight.delete(issue.id);
@@ -1198,11 +1211,35 @@ const scanPrograms = async (programs: Issue[]): Promise<void> => {
   }
 };
 
-/** Comment body for a run that stalled (transient API drop or silent crash). */
-const buildStalledComment = (result: InvokeResult): string => {
-  const why = result.transientFailure
-    ? "my connection to the model API dropped mid-run"
+/**
+ * Whether the ticket is still in the active state — a crashed run may already have moved
+ * it on (its change request is in review, say). Unreadable counts as active: better to
+ * flag the ticket than to strand it.
+ */
+const isStillActive = async (issue: Issue): Promise<boolean> => {
+  try {
+    return (await findIssue(issue.identifier))?.stateName === env.ACTIVE_STATE;
+  } catch {
+    return true;
+  }
+};
+
+/** Why a run didn't finish, in the first person, for the ticket comment. */
+const stalledReason = (result: InvokeResult): string => {
+  if (result.timedOut) {
+    return `my run went past the time limit (${Math.round(env.AGENT_MAX_PROCESSING_TIME / 60)} min)`;
+  }
+  if (result.transientFailure) {
+    return "my connection to the model API dropped mid-run";
+  }
+  return result.exitCode !== 0
+    ? `the agent kept failing (exit code ${result.exitCode})`
     : "my run ended without producing a final result (the agent exited mid-flight)";
+};
+
+/** Comment body for a run that didn't finish (crash, timeout, transient API drop). */
+const buildStalledComment = (result: InvokeResult): string => {
+  const why = stalledReason(result);
   return [
     `🧬 I stopped before finishing — ${why}.`,
     "",
@@ -1215,8 +1252,8 @@ const buildStalledComment = (result: InvokeResult): string => {
 };
 
 /**
- * A run exited 'cleanly' (code 0) but never finished — a dropped API socket or a
- * silent crash. Post an explanatory comment and move the issue to BLOCKED so a
+ * A run never finished — a dropped API socket, a silent crash, or a failure or timeout
+ * that outlasted its retries. Post an explanatory comment and move the issue to BLOCKED so a
  * human sees it and a reply re-dispatches a resume, instead of the issue silently
  * stalling in ACTIVE_STATE (decideAction returns `nothing` for it). Best-effort.
  */
@@ -1227,12 +1264,29 @@ const postStalledBlock = async (issue: Issue, result: InvokeResult): Promise<voi
     await record(
       issue,
       "stalled",
-      result.transientFailure ? "transient API drop — moved to Blocked" : "silent crash (no success result) — moved to Blocked"
+      `${stalledReason(result)} — moved to ${env.BLOCKED_STATE}`
     );
     logger.warn(`${logger.tag.flow} [${issue.identifier}] run stalled — posted block, moved to "${env.BLOCKED_STATE}"`);
   } catch (error) {
     logger.error(
       `${logger.tag.flow} [${issue.identifier}] failed to post stalled block:`,
+      error instanceof Error ? error.message : error
+    );
+  }
+};
+
+/** The run never got going (no worktree, no `claude` binary): say why and move to BLOCKED. Best-effort. */
+const postSpawnFailedBlock = async (issue: Issue, message: string): Promise<void> => {
+  try {
+    await tracker.postComment(
+      issue,
+      `🧬 I couldn't start the run: \`${message.slice(0, 300)}\`\n\n**Reply here** (e.g. "retry") and I'll try again.`
+    );
+    await tracker.moveToState(issue, env.BLOCKED_STATE);
+    await record(issue, "stalled", `couldn't start the run — moved to ${env.BLOCKED_STATE}`);
+  } catch (error) {
+    logger.error(
+      `${logger.tag.flow} [${issue.identifier}] failed to post spawn-failure block:`,
       error instanceof Error ? error.message : error
     );
   }
@@ -1539,15 +1593,16 @@ const publishDaemonConfig = (): void => {
  * Close the lifecycle of any run whose daemon was killed mid-flight: its latest log
  * event is `agent-start` with no outcome after it, so the dashboard would otherwise
  * resurrect it as a stale row forever. Write a closing `agent-interrupted` event so
- * the record is honest and the row reads as `interrupted`; the ticket is still in
- * the active state, so the first scan re-picks it up and continues normally. The
+ * the record is honest and the row reads as `interrupted`, and queue a resume, which the
+ * next scan dispatches if the ticket is still in the active state. The
  * file lock is already self-healing (the owning PID is dead → reclaimed on dispatch),
  * so there's nothing to unlock here. Best-effort: a DB hiccup must not block startup.
  */
 const reconcileInterruptedRuns = async (): Promise<void> => {
   let orphaned: { tracker: string; identifier: string }[];
   try {
-    orphaned = await findInterruptedRuns();
+    // A second Gene process here (a `--once`, say) may still be running one.
+    orphaned = (await findInterruptedRuns()).filter(o => !isHeldByLiveProcess(o.identifier));
   } catch (error) {
     logger.warn(
       `${logger.tag.flow} could not reconcile interrupted runs:`,
@@ -1560,7 +1615,7 @@ const reconcileInterruptedRuns = async (): Promise<void> => {
   }
   logger.info(
     `${logger.tag.flow} reconciling ${orphaned.length} run(s) interrupted by a previous shutdown: ` +
-    `${orphaned.map(o => o.identifier).join(", ")} — left in "${env.ACTIVE_STATE}", will be re-picked up`
+    `${orphaned.map(o => o.identifier).join(", ")} — resuming those still in "${env.ACTIVE_STATE}"`
   );
   for (const { tracker: trackerName, identifier } of orphaned) {
     await logEvent({
@@ -1569,6 +1624,9 @@ const reconcileInterruptedRuns = async (): Promise<void> => {
       event: "agent-interrupted",
       detail: "daemon stopped mid-run; no outcome was recorded"
     });
+    if (trackerName === tracker.name) {
+      requestRetry(identifier, "resume");
+    }
   }
 };
 
@@ -1579,8 +1637,8 @@ const reconcileInterruptedRuns = async (): Promise<void> => {
  */
 const resumeLimitedRuns = async (): Promise<void> => {
   try {
-    const limited = await findLimitedRuns(tracker.name);
-    limited.forEach(requestRetry);
+    const limited = (await findLimitedRuns(tracker.name)).filter(id => !isHeldByLiveProcess(id));
+    limited.forEach(id => requestRetry(id, "resume"));
     if (limited.length > 0) {
       logger.info(`${logger.tag.flow} resuming ${limited.length} run(s) paused by a usage limit: ${limited.join(", ")}`);
     }

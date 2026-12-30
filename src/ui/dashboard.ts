@@ -7,8 +7,8 @@
  *
  * It exposes a small imperative surface to {@link ./app.ts}: {@link Dashboard.render}
  * (called on every state change and animation tick), {@link Dashboard.appendLog},
- * and {@link Dashboard.getOrderedIds} (so the controller can map the selected row
- * index back to an issue identifier). It is the only place — together with
+ * and {@link Dashboard.getOrderedIds} (so the controller can move the selection from
+ * one row to the next). It is the only place — together with
  * detail.ts and header.ts — that imports @opentui/core, so the daemon core never
  * touches FFI.
  */
@@ -71,8 +71,8 @@ export const nextSortMode = (mode: SortMode): SortMode =>
 
 /** Options the controller passes into {@link Dashboard.render} each frame. */
 export interface RenderOptions {
-  /** Highlighted row index, or -1 when no row is selected (the initial state). */
-  selectedIndex: number;
+  /** The highlighted ticket, or null when none is (the initial state). */
+  selectedId: string | null;
   /** Monotonic animation frame, advanced by the controller's timer (drives the spinner). */
   frame: number;
   /** Current epoch ms (passed in so age/uptime/countdown share one clock per frame). */
@@ -283,14 +283,14 @@ export class Dashboard {
     this.root.add(this.footer);
   }
 
-  /** Issue identifiers in the order rows are currently displayed (selection ↔ id map). */
+  /** Issue identifiers in the order rows are currently displayed. */
   getOrderedIds(): string[] {
     return this.orderedIds;
   }
 
   /** Update the whole dashboard from a snapshot + per-frame options. Cheap; no tree churn. */
   render(snapshot: MonitorSnapshot, options: RenderOptions): void {
-    const { selectedIndex, frame, now, sort, hideDone, onlyPrograms, notice } = options;
+    const { selectedId, frame, now, sort, hideDone, onlyPrograms, notice } = options;
     const d = snapshot.daemon;
     const width = this.renderer.width;
 
@@ -302,6 +302,7 @@ export class Dashboard {
     const visible = filterAgents(afterDone, { onlyPrograms: !!onlyPrograms });
     const sorted = sortAgents(visible, sort, now);
     this.orderedIds = sorted.map(a => a.id);
+    const selectedIndex = selectedId === null ? -1 : this.orderedIds.indexOf(selectedId);
     this.placeholder.visible = sorted.length === 0;
 
     // 2 columns of padding, plus 1 for the table's scrollbar.

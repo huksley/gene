@@ -757,12 +757,9 @@ export const invokeAgent = async (
     monitor.agentFinished(id, timedOut ? "timeout" : "error", durationMs);
   }
 
-  if (exitCode !== 0 && !authFailure) {
+  if (exitCode !== 0 && !authFailure && !monitor.isCancelled(id)) {
     const tried = attemptsMade > 1 ? ` after ${attemptsMade} attempts` : "";
-    logger.error(
-      `${logger.tag.invoke} [${id}] agent exited ${exitCode}${tried} — issue left in "${env.ACTIVE_STATE}"; ` +
-      `inspect, then re-trigger or \`npm run reset -- ${id}\``
-    );
+    logger.error(`${logger.tag.invoke} [${id}] agent exited ${exitCode}${tried} — giving up on this run`);
   }
   return { kind: "spawned", worktreePath, exitCode, sawSuccessResult, transientFailure, transientReason, authFailure, authReason, timedOut };
 };
