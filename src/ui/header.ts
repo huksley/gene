@@ -63,17 +63,19 @@ export class Header {
     this.explainStatus = new BoxRenderable(renderer, {
       id: "gene-explain-status",
       flexDirection: "row",
-      alignItems: "center",
+      flexWrap: "wrap",
       columnGap: 1
     })
     this.explainStatus.add(new TextRenderable(renderer, {
       id: "gene-explain-status-label",
       content: t`${fg(palette.muted)("Legend:")}`,
+      flexShrink: 0
     }))
     for (const status of AgentStatuses) {
       this.explainStatus.add(new TextRenderable(renderer, {
         id: "gene-explain-status-item",
         content: t`${fg(statusColor(status))(statusGlyph(status))} ${fg(palette.dim)(statusLabel(status))}`,
+        flexShrink: 0
       }))
     }
     this.root.add(this.explainStatus);
@@ -91,13 +93,15 @@ export class Header {
 
     const running = snapshot.agents.filter(a => a.status === "running").length;
     const queued = snapshot.agents.filter(a => a.status === "queued").length;
+    const limited = snapshot.agents.filter(a => a.status === "limited").length;
     const programs = snapshot.agents.filter(a => a.isProgram).length;
     // Nested `t` fragments stringify to "[object Object]", so keep this one flat: each
     // optional segment is a single coloured chunk (separator included) that collapses to
     // "" when absent — no trailing whitespace in the common no-queue/no-program case.
     const queuedChunk = queued > 0 ? fg(palette.info)(`  ·  ${queued} queued`) : "";
+    const limitedChunk = limited > 0 ? fg(palette.warn)(`  ·  ${limited} waiting on usage limit`) : "";
     const programsChunk = programs > 0 ? fg(palette.accent)(`  ·  ${PROGRAM_GLYPH} ${programs} programs`) : "";
-    this.agentsLine.content = t`${fg(palette.muted)("Agents:")}  ${bold(fg(running > 0 ? palette.accent : palette.text)(`${running}/${d.maxConcurrent}`))} running${queuedChunk}${programsChunk}`;
+    this.agentsLine.content = t`${fg(palette.muted)("Agents:")}  ${bold(fg(running > 0 ? palette.accent : palette.text)(`${running}/${d.maxConcurrent}`))} running${limitedChunk}${queuedChunk}${programsChunk}`;
 
     const uptime = humanDuration(now - d.startedAt);
     const phaseLabel = d.phase === "scanning" ? "scanning…" : d.phase === "starting" ? "starting…" : "idle";

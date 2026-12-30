@@ -50,14 +50,14 @@ export interface TokenUsage {
 
 /**
  * Lifecycle of one dispatched agent run. Mirrors the outcomes invoke.ts can record
- * (agent-done / agent-error / agent-timeout / agent-cancelled) plus the two states
- * that exist only in memory before an outcome: "queued" (dispatched, not yet
- * spawned) and "running" (child alive). `interrupted` is reconstructed from the log
+ * (agent-done / agent-error / agent-timeout / agent-cancelled) plus the states that
+ * come before an outcome: "queued" (dispatched, not yet spawned), "running" (child
+ * alive) and "limited" (no child: waiting out a Claude usage limit before a retry). `interrupted` is reconstructed from the log
  * for a run whose daemon was killed mid-flight — `agent-start` was recorded but no
  * outcome ever followed (see src/db.ts findInterruptedRuns + the startup reconcile).
  */
-export type AgentStatus = "queued" | "running" | "done" | "error" | "timeout" | "cancelled" | "blocked" | "interrupted" | "idle";
-export const AgentStatuses: AgentStatus[] = ["queued", "running", "done", "error", "timeout", "cancelled", "blocked", "interrupted", "idle"];
+export type AgentStatus = "queued" | "running" | "limited" | "done" | "error" | "timeout" | "cancelled" | "blocked" | "interrupted" | "idle";
+export const AgentStatuses: AgentStatus[] = ["queued", "running", "limited", "done", "error", "timeout", "cancelled", "blocked", "interrupted", "idle"];
 
 /**
  * Terminal STAGE shown once an issue reaches the tracker's Done state — it replaces
@@ -253,6 +253,9 @@ class Monitor extends EventEmitter {
 
   /** Kill closures registered by {@link agentSpawned}, used by {@link requestCancel}. */
   private cancels = new Map<string, () => void>();
+
+  /** Ends a usage-limit wait early (see {@link agentLimited}); present only while waiting. */
+  private limitWakes = new Map<string, () => void>();
 
   /** Identifiers the user asked to cancel — read by invoke.ts so a kill isn't auto-retried. */
   private cancelled = new Set<string>();
@@ -467,6 +470,24 @@ class Monitor extends EventEmitter {
     agent.status = "running";
     agent.startedAt = Date.now();
     this.cancels.set(id, cancel);
+    this.limitWakes.delete(id);
+    this.scheduleChange();
+  }
+
+  /**
+   * The run hit a Claude usage limit and waits until `retryAt` to spawn again. `wake`
+   * ends the wait now — for a "retry now" ({@link retryLimitedNow}) and a cancel alike.
+   */
+  agentLimited(id: string, retryAt: number, reason: string, wake: () => void): void {
+    const at = new Date(retryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const text = `usage limit — retrying at ${at} (${reason})`;
+    this.agentEvent(id, { type: "text", text });
+    const agent = this.upsert(id);
+    agent.status = "limited";
+    agent.pid = undefined;
+    agent.lastEvent = text;
+    this.cancels.set(id, wake);
+    this.limitWakes.set(id, wake);
     this.scheduleChange();
   }
 
@@ -500,6 +521,7 @@ class Monitor extends EventEmitter {
       agent.durationMs = durationMs;
     }
     this.cancels.delete(id);
+    this.limitWakes.delete(id);
     this.scheduleChange();
   }
 
@@ -565,6 +587,13 @@ class Monitor extends EventEmitter {
       // already exited — nothing to signal
     }
     return true;
+  }
+
+  /** Retry a run waiting out a usage limit now. False when it isn't waiting on one. */
+  retryLimitedNow(id: string): boolean {
+    const wake = this.limitWakes.get(id);
+    wake?.();
+    return wake !== undefined;
   }
 
   /** Whether the user asked to cancel this run (read by invoke.ts's retry loop). */

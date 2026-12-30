@@ -59,7 +59,7 @@ import { runCheck } from "./trigger/sandbox.ts";
 import { createHost } from "./trigger/host.ts";
 import { completeFinishedParents, isParentAwaitingChildren } from "./subcards.ts";
 import { dispatch as dispatchPluginEvent, setupPlugins } from "./plugins/index.ts";
-import { closeDb, findInterruptedRuns, hasUnfinishedRun, lastDispatchAt, logEvent, readTokenTotal, readIssueLog } from "./db.ts";
+import { closeDb, findInterruptedRuns, findLimitedRuns, hasUnfinishedRun, lastDispatchAt, logEvent, readTokenTotal, readIssueLog } from "./db.ts";
 import { stageIssueAttachments } from "./attachments.ts";
 import { isHeldByLiveProcess, listOwnedLocks, withLock } from "./lock.ts";
 import { resetIssue } from "./reset.ts";
@@ -1573,6 +1573,26 @@ const reconcileInterruptedRuns = async (): Promise<void> => {
 };
 
 /**
+ * Resume runs that were waiting out a Claude usage limit when the daemon stopped: queue a
+ * retry, which the next scan dispatches. (A program resumes through hasUnfinishedRun
+ * instead; its queued retry is simply never consumed.) Best-effort.
+ */
+const resumeLimitedRuns = async (): Promise<void> => {
+  try {
+    const limited = await findLimitedRuns(tracker.name);
+    limited.forEach(requestRetry);
+    if (limited.length > 0) {
+      logger.info(`${logger.tag.flow} resuming ${limited.length} run(s) paused by a usage limit: ${limited.join(", ")}`);
+    }
+  } catch (error) {
+    logger.warn(
+      `${logger.tag.flow} could not resume usage-limited runs:`,
+      error instanceof Error ? error.message : error
+    );
+  }
+};
+
+/**
  * Seed the monitor's running token total from the persisted lifetime sum (this
  * tracker's runs), once at startup — so the dashboard's `Tokens:` line continues
  * across restarts instead of resetting to zero. Runs before any spawn this session,
@@ -1930,6 +1950,7 @@ const main = async (): Promise<void> => {
         // DB never delays the UI mounting.
         reconcile: async () => {
           await reconcileInterruptedRuns();
+          await resumeLimitedRuns();
           await seedTokenTotals();
         },
         // `r` on the dashboard reseeds the table *and* wakes the poll loop so the
@@ -1945,6 +1966,10 @@ const main = async (): Promise<void> => {
         // the next scan (no new comment needed). A program ticket re-fires instead.
         // Explicit intent, so unpause and wake the poll loop like `g` does.
         retry: (identifier: string) => {
+          // Waiting out a usage limit: the run is still in flight, so just end the wait.
+          if (monitor.retryLimitedNow(identifier)) {
+            return;
+          }
           if (lastProgramIds?.has(identifier)) {
             fireProgram(identifier);
           } else {
@@ -2014,6 +2039,7 @@ const main = async (): Promise<void> => {
   // No dashboard to reseed, so just close orphaned runs and restore the lifetime
   // token total before the first scan picks the still-active tickets back up.
   await reconcileInterruptedRuns();
+  await resumeLimitedRuns();
   await seedTokenTotals();
   await runForever(issueFilter);
 };

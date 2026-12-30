@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { matchesTransient, matchesAuthFailure, isRetriable } from "./agent-retry.ts";
+import { matchesTransient, matchesAuthFailure, isRetriable, usageLimitReason, usageLimitDelayMs } from "./agent-retry.ts";
 
 test("matchesTransient flags known dropped-socket / API-transport signatures", () => {
   assert.equal(matchesTransient("API Error: socket connection was closed unexpectedly"), true);
@@ -52,4 +52,27 @@ test("isRetriable: an auth failure is never retried", () => {
   assert.equal(isRetriable(1, "error", false, true), false);
   assert.equal(isRetriable(0, undefined, false, true), false);
   assert.equal(isRetriable(0, "success", true, true), false);
+});
+
+test("usageLimitReason recognises a run refused by a usage limit", () => {
+  for (const result of [
+    "You've hit your session limit · resets 3pm (Europe/Helsinki)",
+    "You've hit your limit · resets 3pm",
+    "Claude AI usage limit reached|1767106800",
+    "You're out of extra usage · resets 5pm"
+  ]) {
+    assert.equal(usageLimitReason({ is_error: true, result }), result);
+  }
+  assert.equal(usageLimitReason({ is_error: true, api_error_status: 429, result: "API Error: slow down" }), "API Error: slow down");
+  assert.equal(usageLimitReason({ is_error: true, api_error_status: 429 }), "rate limited (429)");
+});
+
+test("usageLimitReason ignores finished runs and other errors", () => {
+  assert.equal(usageLimitReason({ is_error: false, result: "Added a banner saying 'You've hit your usage limit'." }), null);
+  assert.equal(usageLimitReason({ is_error: true, api_error_status: 500, result: "API Error: 500" }), null);
+  assert.equal(usageLimitReason({}), null);
+});
+
+test("usageLimitDelayMs waits 1, 5, 10, then 20 minutes from there on", () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 50].map(n => usageLimitDelayMs(n) / 60_000), [1, 5, 10, 20, 20, 20, 20, 20]);
 });

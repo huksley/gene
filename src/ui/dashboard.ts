@@ -95,9 +95,9 @@ export interface RenderOptions {
 export const filterAgents = (agents: AgentState[], opts: { onlyPrograms: boolean }): AgentState[] =>
   opts.onlyPrograms ? agents.filter(a => a.isProgram) : agents;
 
-/** A status's sort bucket: running first, then queued, then everything terminal. */
+/** A status's sort bucket: running first, then queued / usage-limited, then everything terminal. */
 const statusRank = (status: AgentStatus): number =>
-  status === "running" ? 0 : status === "queued" ? 1 : 2;
+  status === "running" ? 0 : status === "queued" || status === "limited" ? 1 : 2;
 
 /** Run age in ms: explicit duration if known, else finished span, else live elapsed. */
 const ageMsOf = (a: AgentState, now: number): number => {

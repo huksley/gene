@@ -6,6 +6,7 @@ type Tone = "ok" | "warn" | "bad" | "run" | "idle" | "review";
 
 const OUTCOME_TONE: Record<RunOutcome, Tone> = {
   running: "run",
+  limited: "warn",
   dispatched: "idle",
   skipped: "idle",
   ok: "ok",

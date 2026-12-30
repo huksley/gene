@@ -190,8 +190,10 @@ export const buildOverview = async (windowDays: number): Promise<Omit<Overview, 
   const agents = new Map(state.agents.map(a => [a.id, a]));
   const running = new Set(state.agents.filter(a => a.status === "running" || a.status === "queued").map(a => a.id));
 
+  const limited = new Set(state.agents.filter(a => a.status === "limited").map(a => a.id));
+
   const [rows, crs, programStates] = await Promise.all([readLogWindow(since), readChangeRequests(), readProgramStates()]);
-  const runs = buildRuns(rows, running);
+  const runs = buildRuns(rows, running, limited);
   const runsById = new Map<string, RunView[]>();
   for (const run of runs) {
     const list = runsById.get(run.identifier);

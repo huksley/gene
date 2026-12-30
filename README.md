@@ -190,6 +190,12 @@ finish — posts a "I stopped before finishing — reply to resume" comment and 
 the issue to **Blocked** rather than letting it stall silently In Progress. The
 worktree is preserved, so a reply resumes from where it left off.
 
+**Usage limits pause a run, they don't fail it** When Claude refuses a run because your
+subscription is out of usage (the 5-hour or weekly limit), the ticket shows as `LIMITED`
+and Gene tries again after 1, 5, 10, then every 20 minutes until it gets through. This
+doesn't use up the retry budget. In the ticket view, `r` tries again right away and `c`
+gives up. A run still waiting when the daemon stops is picked up again on restart.
+
 **Interrupted runs recover on restart** If the daemon itself
 is killed while an agent is mid-run — a hard quit, a crash, a reboot — that run
 never records an outcome; its activity log just ends at `agent-start`. On the next

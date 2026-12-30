@@ -69,3 +69,25 @@ test("setProgramRow does not downgrade a running program to idle", () => {
   assert.equal(row!.isProgram, true);
   assert.notEqual(row!.status, "idle"); // stays running, not reset to idle
 });
+
+test("a usage-limited run can be retried now, and spawning again clears the wait", () => {
+  let woken = 0;
+  monitor.agentDispatched("LIM-1", "processing", "repo");
+  monitor.agentSpawned("LIM-1", 1, () => {});
+  assert.equal(monitor.retryLimitedNow("LIM-1"), false);
+  monitor.agentLimited("LIM-1", Date.now() + 60_000, "You've hit your session limit", () => (woken += 1));
+  assert.equal(monitor.getAgent("LIM-1")?.status, "limited");
+  assert.equal(monitor.retryLimitedNow("LIM-1"), true);
+  assert.equal(woken, 1);
+  monitor.agentSpawned("LIM-1", 2, () => {});
+  assert.equal(monitor.getAgent("LIM-1")?.status, "running");
+  assert.equal(monitor.retryLimitedNow("LIM-1"), false);
+});
+
+test("cancelling a usage-limited run ends its wait", () => {
+  let woken = 0;
+  monitor.agentLimited("LIM-2", Date.now() + 60_000, "limit", () => (woken += 1));
+  assert.equal(monitor.requestCancel("LIM-2"), true);
+  assert.equal(woken, 1);
+  assert.equal(monitor.isCancelled("LIM-2"), true);
+});

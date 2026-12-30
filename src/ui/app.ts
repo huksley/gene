@@ -97,7 +97,9 @@ export interface StartUiOptions {
  * Anything else unrecognised falls through to `queued` (a just-dispatched run).
  */
 const statusFromEvent = (event: string): AgentStatus =>
-  event.includes("cancel")
+  event === "agent-limited"
+    ? "limited"
+    : event.includes("cancel")
     ? "cancelled"
     : event.includes("timeout")
       ? "timeout"
@@ -508,7 +510,7 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
       return;
     }
     const agent = monitor.getAgent(id);
-    if (!agent || agent.status !== "running") {
+    if (!agent || (agent.status !== "running" && agent.status !== "limited")) {
       cancelNotice = agent
         ? `Can't cancel ${id} — it isn't running (${statusLabel(agent.status)})`
         : `Can't cancel ${id} — no live agent for it`;
@@ -528,11 +530,13 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
   /**
    * If the open ticket's agent is live, explain for 2s (in the footer, like armCancel)
    * why `action` isn't available and return true. Retry and reset only act on a ticket
-   * that isn't working — cancel it first with `c`.
+   * that isn't working — cancel it first with `c`. A run waiting out a usage limit can be
+   * retried (that ends the wait), but not reset.
    */
   const refuseWhileLive = (id: string, action: string): boolean => {
     const agent = monitor.getAgent(id);
-    if (agent && (agent.status === "running" || agent.status === "queued")) {
+    const limited = agent?.status === "limited" && action !== "retry";
+    if (agent && (agent.status === "running" || agent.status === "queued" || limited)) {
       cancelNotice = `Can't ${action} ${id} while its agent is ${statusLabel(agent.status)} — press c to cancel it first`;
       cancelNoticeAt = Date.now();
       return true;
@@ -550,7 +554,7 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
     if (retryArmedId === id && now - retryArmedAt <= 2000) {
       retryArmedId = null;
       options.retry(id);
-      showToast(`↻ retrying ${id} — the agent starts on this scan`, palette.info);
+      showToast(`↻ retrying ${id} now`, palette.info);
     } else {
       retryArmedId = id;
       retryArmedAt = now;
@@ -664,7 +668,7 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
     // Stop Gene acting on it immediately if an agent is live (the label drop only
     // governs future scans). Its worktree/branch are left for `reset` to clean.
     const agent = monitor.getAgent(id);
-    if (agent && agent.status === "running") {
+    if (agent && (agent.status === "running" || agent.status === "limited")) {
       monitor.requestCancel(id);
     }
     try {
@@ -705,7 +709,7 @@ export const startUi = async (options: StartUiOptions): Promise<void> => {
       showToast(`${id} is not a program`, palette.warn);
       return;
     }
-    const running = agent.status === "running" || agent.status === "queued";
+    const running = agent.status === "running" || agent.status === "queued" || agent.status === "limited";
     const now = Date.now();
     if (fireArmedId === id && now - fireArmedAt <= 2000) {
       fireArmedId = null;

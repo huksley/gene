@@ -41,6 +41,7 @@ const NOTE_EVENTS = new Set([
   "run-notes-updated",
   "parent-complete",
   "stalled",
+  "agent-limited",
   "reset"
 ]);
 
@@ -69,9 +70,14 @@ const durationBetween = (from: string, to: string): number | undefined => {
 /**
  * Group log rows (any order of identifiers, but ascending within one) into runs, newest
  * first. `running` names the identifiers with a live agent right now: the latest open
- * run of one of those reads `running` instead of `dispatched`.
+ * run of one of those reads `running` instead of `dispatched`. `limited` names those
+ * waiting out a Claude usage limit, whose latest open run reads `limited`.
  */
-export const buildRuns = (rows: LogRow[], running: ReadonlySet<string> = new Set()): RunView[] => {
+export const buildRuns = (
+  rows: LogRow[],
+  running: ReadonlySet<string> = new Set(),
+  limited: ReadonlySet<string> = new Set()
+): RunView[] => {
   const byId = new Map<string, LogRow[]>();
   for (const row of rows) {
     const list = byId.get(row.identifier);
@@ -144,7 +150,9 @@ export const buildRuns = (rows: LogRow[], running: ReadonlySet<string> = new Set
 
     own.forEach((run, i) => {
       const latest = i === own.length - 1;
-      if (run.outcome === "running" && !(latest && running.has(identifier))) {
+      if (run.outcome === "running" && latest && limited.has(identifier)) {
+        run.outcome = "limited";
+      } else if (run.outcome === "running" && !(latest && running.has(identifier))) {
         // Spawned but no outcome, and no live agent: the daemon lost it.
         run.outcome = "interrupted";
       } else if (run.outcome === "dispatched" && latest && running.has(identifier)) {

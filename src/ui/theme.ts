@@ -53,6 +53,7 @@ export const statusColor = (status: AgentStatus): string => {
     case "timeout":
     case "cancelled":
     case "blocked":
+    case "limited":
       return palette.warn;
     case "interrupted":
       return palette.muted; // a ghost row from a dead daemon — faded, not alarming
@@ -78,6 +79,8 @@ export const statusGlyph = (status: AgentStatus): string => {
       return "⊘";
     case "blocked":
       return "⏸"; // halted, awaiting a human reply
+    case "limited":
+      return "◷"; // out of Claude usage, retrying later
     case "interrupted":
       return "↯"; // run severed when its daemon was killed mid-flight
     case "idle":

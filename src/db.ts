@@ -644,9 +644,29 @@ export const findInterruptedRuns = async (): Promise<{ tracker: string; identifi
 };
 
 /**
+ * Tickets whose daemon stopped while a run was waiting out a Claude usage limit: the
+ * latest event is `agent-limited`. The wait lives in memory, so startup resumes these.
+ */
+export const findLimitedRuns = async (tracker: string): Promise<string[]> => {
+  const db = await getDb();
+  const res = await db.query<{ identifier: string }>(
+    `SELECT identifier
+       FROM (
+         SELECT DISTINCT ON (identifier) identifier, event
+           FROM issue_log
+          WHERE tracker = $1
+          ORDER BY identifier, id DESC
+       ) latest
+      WHERE event = 'agent-limited'`,
+    [tracker]
+  );
+  return res.rows.map(row => row.identifier);
+};
+
+/**
  * Whether this ticket's activity log ends on a run that never produced an outcome — its
- * last event is `agent-start` (the daemon died mid-run) or `agent-interrupted` (startup
- * reconcile already stamped that run closed). Same test as {@link findInterruptedRuns},
+ * last event is `agent-start` (the daemon died mid-run), `agent-limited` (it died waiting
+ * out a usage limit) or `agent-interrupted` (startup reconcile already stamped it closed). Same test as {@link findInterruptedRuns},
  * scoped to one ticket.
  *
  * The programs lifecycle uses it as the *evidence* for a resume, in place of inferring
@@ -662,7 +682,7 @@ export const hasUnfinishedRun = async (tracker: string, identifier: string): Pro
     [tracker, identifier]
   );
   const event = res.rows[0]?.event;
-  return event === "agent-start" || event === "agent-interrupted";
+  return event === "agent-start" || event === "agent-limited" || event === "agent-interrupted";
 };
 
 /**

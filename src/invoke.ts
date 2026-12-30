@@ -29,7 +29,7 @@ import { localPathFor, type RepoTarget } from "./repos.ts";
 import { tracker } from "./tracker/index.ts";
 import type { Issue } from "./tracker/index.ts";
 import type { Forge } from "./forge/index.ts";
-import { isRetriable, matchesAuthFailure, matchesTransient } from "./agent-retry.ts";
+import { isRetriable, matchesAuthFailure, matchesTransient, usageLimitDelayMs, usageLimitReason } from "./agent-retry.ts";
 import { TokenAccumulator } from "./tokens.ts";
 import chalk from "chalk";
 
@@ -224,6 +224,8 @@ type StreamEvent = {
   duration_ms?: number;
   result?: string;
   is_error?: boolean;
+  /** HTTP status of the API error that ended the run, on an `is_error` result. */
+  api_error_status?: number | null;
 };
 
 // AgentEvent — the distilled, JSON-serialisable view of one stream event — now
@@ -283,7 +285,9 @@ const toAgentEvents = (event: StreamEvent): AgentEvent[] => {
     return out;
   }
   if (event.type === "result") {
-    return [{ type: "result", subtype: event.subtype ?? "error", durationMs: event.duration_ms, result: event.result }];
+    // An API error (a usage limit, say) ends the run as subtype "success" + is_error.
+    const subtype = event.is_error && event.subtype === "success" ? "error" : (event.subtype ?? "error");
+    return [{ type: "result", subtype, durationMs: event.duration_ms, result: event.result }];
   }
   return [];
 };
@@ -320,6 +324,16 @@ const renderEvent = (issueId: string, events: AgentEvent[]): void => {
 
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/** Wait out a usage limit until `ms` pass, or the operator retries or cancels the run. */
+const waitForUsageLimit = (id: string, ms: number, reason: string): Promise<void> =>
+  new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    monitor.agentLimited(id, Date.now() + ms, reason, () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 
 /** Grace between SIGTERM and SIGKILL when a run overruns GENE_AGENT_MAX_PROCESSING_TIME. */
 const KILL_GRACE_MS = 10_000;
@@ -404,6 +418,8 @@ const runClaudeOnce = (
   transientReason: string | null;
   authFailure: boolean;
   authReason: string | null;
+  /** The CLI's message when a Claude usage limit refused the run, else null. */
+  limitReason: string | null;
   tokens: TokenUsage;
   events: AgentEvent[];
 }> =>
@@ -416,6 +432,7 @@ const runClaudeOnce = (
     let transientReason: string | null = null;
     let authFailure = false;
     let authReason: string | null = null;
+    let limitReason: string | null = null;
     const events: AgentEvent[] = [];
     // An expired login surfaces as assistant text and/or the result text; flag it so
     // the run is neither retried nor recorded as a clean finish.
@@ -505,6 +522,7 @@ const runClaudeOnce = (
           resultSubtype = event.subtype;
           resultText = event.result;
           durationMs = event.duration_ms;
+          limitReason = usageLimitReason(event);
           if (typeof event.result === "string") {
             checkAuth(event.result);
           }
@@ -560,6 +578,7 @@ const runClaudeOnce = (
         transientReason,
         authFailure,
         authReason,
+        limitReason,
         tokens: tokenAcc.total(),
         events
       });
@@ -611,6 +630,9 @@ export const invokeAgent = async (
   let transientReason: string | null = null;
   let authFailure = false;
   let authReason: string | null = null;
+  let limitReason: string | null = null;
+  /** Consecutive usage-limit retries, indexing the wait schedule. */
+  let limitRetries = 0;
   let attemptsMade = 0;
   let events: AgentEvent[] = [];
   // This run's final token usage — the last attempt's accumulated total. Attached to
@@ -629,7 +651,7 @@ export const invokeAgent = async (
     logger.info(`${logger.tag.invoke} [${id}] spawning agent in ${worktreePath}${suffix}`);
     logger.info(`${logger.tag.invoke} [${id}]   prompt: ${prompt.length} chars`);
 
-    ({ exitCode, resultSubtype, resultText, durationMs, timedOut, transientFailure, transientReason, authFailure, authReason, tokens: runTokens, events } =
+    ({ exitCode, resultSubtype, resultText, durationMs, timedOut, transientFailure, transientReason, authFailure, authReason, limitReason, tokens: runTokens, events } =
       await runClaudeOnce(issue, prompt, worktreePath, allowedTools, childEnv, updatePid));
 
     // Operator cancelled this run from the TUI: the child was already signalled, so
@@ -638,6 +660,28 @@ export const invokeAgent = async (
     // cancelled rather than letting the retry loop fight the kill.
     if (monitor.isCancelled(id)) {
       break;
+    }
+
+    // Out of Claude usage: not a failure, just too early. Wait and spawn again without
+    // spending the retry budget. The wait keeps the run's concurrency slot on purpose —
+    // any other ticket would only hit the same limit.
+    if (limitReason) {
+      // A run that got some work done before the limit starts the schedule over.
+      limitRetries = events.some(e => e.type === "tool_use") ? 1 : limitRetries + 1;
+      const wait = usageLimitDelayMs(limitRetries);
+      const detail = `usage limit — retry ${limitRetries} in ${wait / 60_000} min: ${limitReason}`;
+      logger.warn(`${logger.tag.invoke} [${id}] ${detail}`);
+      await recordAgent("agent-limited", detail, events, runTokens);
+      // Already on record above; a cancel during the wait must not count them twice.
+      runTokens = { in: 0, out: 0, total: 0 };
+      if (!monitor.isCancelled(id)) {
+        await waitForUsageLimit(id, wait, limitReason);
+      }
+      if (monitor.isCancelled(id)) {
+        break;
+      }
+      attempt -= 1;
+      continue;
     }
 
     if (timedOut) {

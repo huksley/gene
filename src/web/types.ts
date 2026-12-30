@@ -14,6 +14,7 @@
  */
 export type RunOutcome =
   | "running"
+  | "limited"
   | "dispatched"
   | "skipped"
   | "ok"

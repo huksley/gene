@@ -98,3 +98,13 @@ test("a run takes its ticket URL from the dispatch row", () => {
   ]);
   assert.equal(run!.url, "https://linear.app/acme/issue/C-6/t");
 });
+
+test("a run waiting out a usage limit reads limited while live, interrupted once its daemon is gone", () => {
+  const rows = [
+    row("APP-8", "dispatch", "09:00", "processing → group/app [gitlab] ⎇ gene/app-8"),
+    row("APP-8", "agent-start", "09:00"),
+    row("APP-8", "agent-limited", "09:10", "usage limit — retry 1 in 1 min: You've hit your session limit")
+  ];
+  assert.equal(buildRuns(rows, new Set(), new Set(["APP-8"]))[0]!.outcome, "limited");
+  assert.equal(buildRuns(rows)[0]!.outcome, "interrupted");
+});

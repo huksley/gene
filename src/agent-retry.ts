@@ -10,6 +10,9 @@
  *  - `matchesAuthFailure` recognises the CLI's own "not logged in" output (an
  *    expired OAuth session, a bad API key). Re-spawning can't fix that — only a
  *    human re-login can — so it is never retried.
+ *  - `usageLimitReason` recognises a run refused by a Claude usage limit (the 5-hour
+ *    session limit, the weekly one). Quick re-spawns can't fix that but time does, so it
+ *    is retried on its own slow schedule, `usageLimitDelayMs`, outside the retry budget.
  *  - `isRetriable` decides whether a finished run should be spawned again within
  *    the retry budget — covering both non-zero crashes and the deceptive exit-0
  *    "didn't actually finish" cases (silent crash / transient drop).
@@ -46,6 +49,39 @@ export const AUTH_FAILURE_PATTERNS: RegExp[] = [
 /** True when `text` is the CLI reporting that it could not authenticate. */
 export const matchesAuthFailure = (text: string): boolean =>
   AUTH_FAILURE_PATTERNS.some(pattern => pattern.test(text));
+
+/** Whole-message signatures of a Claude usage limit, across CLI versions. */
+const USAGE_LIMIT_PATTERNS: RegExp[] = [
+  /^\s*you['’]ve hit your\b.{0,40}\blimit\b/i,
+  /^\s*(claude (ai )?)?usage limit reached\b/i,
+  /^\s*you['’]re out of (extra usage|usage credits)\b/i
+];
+
+/**
+ * Why a run was refused by a usage limit (the CLI's own message, e.g. "You've hit your
+ * session limit · resets 3pm"), or null when it wasn't. Reads the stream's terminal `result`
+ * event only: that is the run's outcome, whereas a 429 mid-run may have been recovered from.
+ */
+export const usageLimitReason = (event: {
+  is_error?: boolean;
+  api_error_status?: number | null;
+  result?: string;
+}): string | null => {
+  const text = event.result ?? "";
+  const refused = event.is_error === true && event.api_error_status === 429;
+  return refused || USAGE_LIMIT_PATTERNS.some(pattern => pattern.test(text))
+    ? text.trim().slice(0, 300) || "rate limited (429)"
+    : null;
+};
+
+const USAGE_LIMIT_DELAYS_MIN = [1, 5, 10, 20];
+
+/**
+ * Wait before retry number `retry` (1-based) of a usage-limited run: 1, 5, 10, then every
+ * 20 minutes for as long as the limit lasts — a 5-hour window outlives any short budget.
+ */
+export const usageLimitDelayMs = (retry: number): number =>
+  USAGE_LIMIT_DELAYS_MIN[Math.min(Math.max(retry, 1), USAGE_LIMIT_DELAYS_MIN.length) - 1]! * 60_000;
 
 /**
  * Should a finished run be retried (within the AGENT_MAX_RETRIES budget)?
