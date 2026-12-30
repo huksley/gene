@@ -183,6 +183,9 @@ export const env = {
   // forge name) — hence they're read directly rather than via the active TP prefix.
   GITLAB_IGNORE_COMMENTS: optional("GITLAB_IGNORE_COMMENTS"),
   GITHUB_IGNORE_COMMENTS: optional("GITHUB_IGNORE_COMMENTS"),
+  // On a public repo only people with a role on it may start a run by commenting on a
+  // change request. These logins (review bots, outside contributors) may too.
+  TRUSTED_COMMENTERS: list("GENE_TRUSTED_COMMENTERS"),
   REPO_MAP: optional("GENE_REPO_MAP"),
   REPO_URL: optional("GENE_REPO_URL"),
 

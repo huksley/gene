@@ -31,6 +31,8 @@ export type ReviewComment = {
   createdAt: string;
   /** True when the body carries Gene's marker — i.e. it's Gene's own, not a human's. */
   isAgent: boolean;
+  /** False when the author has no role on a public repo — such a comment never starts a run (trust.ts). */
+  isTrusted: boolean;
 };
 
 /** A snapshot of an open change request: its CI verdict and discussion. */

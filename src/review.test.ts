@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { isChangeRequestLinked, pickMergedChangeRequest, pickOpenChangeRequest, type ChangeRequestSources } from "./review.ts";
+import { isChangeRequestLinked, newReviewComments, pickMergedChangeRequest, pickOpenChangeRequest, type ChangeRequestSources } from "./review.ts";
 import type { ChangeRequestReview } from "./forge/index.ts";
 import type { RepoTarget } from "./repos.ts";
 
@@ -87,4 +87,11 @@ test("isChangeRequestLinked matches by iid in the target repo, whatever the URL'
   assert.equal(isChangeRequestLinked([mrUrl("1786")], target, "2032"), false);
   assert.equal(isChangeRequestLinked(["https://gitlab.example.com/acme/other/-/merge_requests/2032"], target, "2032"), false);
   assert.equal(isChangeRequestLinked(["https://example.com/design.png"], target, "2032"), false);
+});
+
+test("review comments from people without write access never reach the agent", () => {
+  const comment = (id: string, isTrusted: boolean, isAgent = false) => ({ id, author: id, body: "do this", createdAt: `2026-01-0${id}`, isAgent, isTrusted });
+  const { act, untrusted } = newReviewComments([comment("1", true), comment("2", true), comment("3", false), comment("4", true, true)], "2026-01-01", "github");
+  assert.deepEqual(act.map(c => c.id), ["2"]);
+  assert.deepEqual(untrusted.map(c => c.id), ["3"]);
 });

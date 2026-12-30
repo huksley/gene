@@ -9,6 +9,7 @@ import logger from "../logger.ts";
 import { env } from "../config.ts";
 import { run, runStreaming } from "../exec.ts";
 import { detectDefaultBranch, fetch } from "../git.ts";
+import { isAllowlisted, isPublicRepo } from "./trust.ts";
 import type { RepoTarget } from "../repos.ts";
 import type {
   ChangeRequestContext,
@@ -27,6 +28,9 @@ const GITLAB_RUNNING = new Set([
   "running",
   "scheduled"
 ]);
+
+/** GitLab access level: Reporter — someone the project let in, not just anyone passing by. */
+const GITLAB_REPORTER = 20;
 
 const mapPipelineStatus = (status: string | undefined): CiStatus => {
   if (status === "success") return "success";
@@ -156,6 +160,7 @@ export class GitlabForge implements Forge {
     }
 
     const notes = await this.api(repo, `projects/${enc}/merge_requests/${mr.iid}/notes?sort=asc&per_page=100`);
+    const trusts = await this.trustedAuthors(repo, notes);
     const comments: ReviewComment[] = Array.isArray(notes)
       ? notes
         .filter((n: any) => !n.system) // drop "changed status to…" system notes
@@ -166,7 +171,8 @@ export class GitlabForge implements Forge {
             author: n.author?.username ?? "?",
             body,
             createdAt: String(n.created_at ?? ""),
-            isAgent: body.includes(env.AGENT_MARKER)
+            isAgent: body.includes(env.AGENT_MARKER),
+            isTrusted: trusts(n)
           };
         })
       : [];
@@ -184,13 +190,39 @@ export class GitlabForge implements Forge {
     };
   }
 
+  /**
+   * Which notes' authors may start a run (see trust.ts). On a public project that takes
+   * Reporter access or more, looked up per author; elsewhere everyone who can comment may.
+   */
+  private async trustedAuthors(repo: RepoTarget, notes: any): Promise<(note: any) => boolean> {
+    const enc = encodeURIComponent(repo.repoPath);
+    const open = (Array.isArray(notes) ? notes : []).filter(
+      (n: any) => !n.system && !isAllowlisted(String(n.author?.username ?? "")) && !String(n.body ?? "").includes(env.AGENT_MARKER)
+    );
+    const isPublic =
+      open.length > 0 &&
+      (await isPublicRepo(`${repo.host}/${repo.repoPath}`, async () => (await this.api(repo, `projects/${enc}`))?.visibility));
+    if (!isPublic) {
+      return () => true;
+    }
+    const members = new Set<unknown>();
+    for (const id of new Set(open.map((n: any) => n.author?.id))) {
+      const member = id === undefined ? null : await this.api(repo, `projects/${enc}/members/all/${id}`);
+      if (Number(member?.access_level ?? 0) >= GITLAB_REPORTER) {
+        members.add(id);
+      }
+    }
+    return note => members.has(note.author?.id) || isAllowlisted(String(note.author?.username ?? ""));
+  }
+
   async getReviewStatus(repo: RepoTarget, branch: string): Promise<ChangeRequestReview | null> {
     const enc = encodeURIComponent(repo.repoPath);
     const mrs = await this.api(
       repo,
-      `projects/${enc}/merge_requests?source_branch=${encodeURIComponent(branch)}&state=opened&per_page=1`
+      `projects/${enc}/merge_requests?source_branch=${encodeURIComponent(branch)}&state=opened&per_page=20`
     );
-    const mr: any = Array.isArray(mrs) ? mrs[0] : undefined;
+    // The filter is on the branch name alone, so a fork can offer the same one.
+    const mr: any = Array.isArray(mrs) ? mrs.find((m: any) => m.source_project_id === m.target_project_id) : undefined;
     if (!mr) {
       return null;
     }

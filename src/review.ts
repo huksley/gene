@@ -196,6 +196,27 @@ const toContext = (forge: Forge, review: ChangeRequestReview, newComments: Revie
 });
 
 /**
+ * The comments posted since the cursor: those the agent should act on, and those it must
+ * not because their author has no role on a public repo. Gene's own and ignore-listed
+ * comments are in neither.
+ */
+export const newReviewComments = (
+  comments: ReviewComment[],
+  handledCommentAt: string | undefined,
+  forgeName: string
+): { act: ReviewComment[]; untrusted: ReviewComment[] } => {
+  const fresh = comments.filter(
+    c =>
+      !c.isAgent &&
+      (handledCommentAt === undefined || c.createdAt > handledCommentAt) &&
+      // Ignore-listed review comments don't re-trigger, and (since toContext feeds the
+      // prompt from these) are also kept out of what the agent is asked to address.
+      !commentIsIgnored(forgeName, c.body)
+  );
+  return { act: fresh.filter(c => c.isTrusted), untrusted: fresh.filter(c => !c.isTrusted) };
+};
+
+/**
  * Given an already-found open change request, decide whether to (re-)dispatch the
  * agent, comparing CI + comments against the persisted cursor. New human comments
  * act immediately, even while CI is still running. With `alwaysAct` (picking up an
@@ -210,14 +231,13 @@ const decideReviewOutcome = async (
   alwaysAct: boolean
 ): Promise<ReviewOutcome> => {
   const cursor = await readCursor(issueId);
-  const newComments = review.comments.filter(
-    c =>
-      !c.isAgent &&
-      (cursor.handledCommentAt === undefined || c.createdAt > cursor.handledCommentAt) &&
-      // Ignore-listed review comments don't re-trigger, and (since toContext feeds the
-      // prompt from newComments) are also kept out of what the agent is asked to address.
-      !commentIsIgnored(forge.name, c.body)
-  );
+  const { act: newComments, untrusted } = newReviewComments(review.comments, cursor.handledCommentAt, forge.name);
+  // Say who was passed over and how to let them in, or a real reviewer would wonder.
+  const passedOver =
+    untrusted.length > 0
+      ? `; ignoring ${untrusted.length} comment(s) from people without a role on this public repo ` +
+        `(${[...new Set(untrusted.map(c => c.author))].join(", ")}) — allow with GENE_TRUSTED_COMMENTERS`
+      : "";
   const ciNewlyFailed = review.ci.status === "failed" && cursor.handledFailedSha !== review.headSha;
 
   const reasons: string[] = [];
@@ -234,10 +254,10 @@ const decideReviewOutcome = async (
   // *failure* yet, and we don't pile an alwaysAct draft pickup onto mid-flight CI.
   if (reasons.length === 0) {
     if (review.ci.status === "running") {
-      return { act: false, reason: "CI still running, no new comments — waiting" };
+      return { act: false, reason: `CI still running, no new comments — waiting${passedOver}` };
     }
     if (!alwaysAct) {
-      return { act: false, reason: `nothing new (CI ${review.ci.status}, no new comments)` };
+      return { act: false, reason: `nothing new (CI ${review.ci.status}, no new comments)${passedOver}` };
     }
     // Draft pickup: act anyway — the open change request itself is the work.
     reasons.push(review.isDraft ? "continuing the attached draft" : "continuing the attached change request");

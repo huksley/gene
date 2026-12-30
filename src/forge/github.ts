@@ -9,6 +9,7 @@ import logger from "../logger.ts";
 import { env } from "../config.ts";
 import { run, runStreaming } from "../exec.ts";
 import { detectDefaultBranch, fetch } from "../git.ts";
+import { hasRepoRole, isAllowlisted, isPublicRepo } from "./trust.ts";
 import type { RepoTarget } from "../repos.ts";
 import type {
   ChangeRequestContext,
@@ -212,7 +213,8 @@ export class GithubForge implements Forge {
         author: c.user?.login ?? "?",
         body: where ? `[${where}] ${body}` : body,
         createdAt: String(c.created_at ?? ""),
-        isAgent: body.includes(marker)
+        isAgent: body.includes(marker),
+        isTrusted: hasRepoRole(c.author_association) || isAllowlisted(String(c.user?.login ?? ""))
       };
     });
   }
@@ -226,15 +228,16 @@ export class GithubForge implements Forge {
    */
   private buildReview(v: any, inline: ReviewComment[] = []): ChangeRequestReview {
     const marker = env.AGENT_MARKER;
-    const toComment = (id: string, author: string, body: string, createdAt: string): ReviewComment => ({
+    const toComment = (id: string, author: string, body: string, createdAt: string, association: unknown): ReviewComment => ({
       id,
       author,
       body,
       createdAt,
-      isAgent: body.includes(marker)
+      isAgent: body.includes(marker),
+      isTrusted: hasRepoRole(association) || isAllowlisted(author)
     });
     const fromComments: ReviewComment[] = (v.comments ?? []).map((c: any) =>
-      toComment(String(c.id ?? c.url ?? ""), c.author?.login ?? "?", String(c.body ?? ""), String(c.createdAt ?? ""))
+      toComment(String(c.id ?? c.url ?? ""), c.author?.login ?? "?", String(c.body ?? ""), String(c.createdAt ?? ""), c.authorAssociation)
     );
     const fromReviews: ReviewComment[] = (v.reviews ?? [])
       .filter((r: any) => String(r.body ?? "").trim().length > 0)
@@ -243,7 +246,8 @@ export class GithubForge implements Forge {
           String(r.id ?? `${r.author?.login}-${r.submittedAt}`),
           r.author?.login ?? "?",
           String(r.body ?? ""),
-          String(r.submittedAt ?? "")
+          String(r.submittedAt ?? ""),
+          r.authorAssociation
         )
       );
     const comments = [...fromComments, ...fromReviews, ...inline]
@@ -263,10 +267,26 @@ export class GithubForge implements Forge {
     };
   }
 
+  /** Off a public repo, being able to comment is itself the permission: trust every author. */
+  private async withTrust(repo: RepoTarget, review: ChangeRequestReview): Promise<ChangeRequestReview> {
+    if (review.comments.every(c => c.isTrusted || c.isAgent)) {
+      return review;
+    }
+    const isPublic = await isPublicRepo(`${repo.host}/${repo.repoPath}`, async () => {
+      const res = await run("gh", ["api", `repos/${repo.repoPath}`], { env: this.ghEnv(repo) });
+      try {
+        return res.code === 0 ? JSON.parse(res.stdout).visibility : undefined;
+      } catch {
+        return undefined;
+      }
+    });
+    return isPublic ? review : { ...review, comments: review.comments.map(c => ({ ...c, isTrusted: true })) };
+  }
+
   async getReviewStatus(repo: RepoTarget, branch: string): Promise<ChangeRequestReview | null> {
     const listRes = await run(
       "gh",
-      ["pr", "list", "-R", repo.repoPath, "--head", branch, "--state", "open", "--json", "number", "--limit", "1"],
+      ["pr", "list", "-R", repo.repoPath, "--head", branch, "--state", "open", "--json", "number,isCrossRepository", "--limit", "20"],
       { env: this.ghEnv(repo) }
     );
     if (listRes.code !== 0) {
@@ -278,7 +298,8 @@ export class GithubForge implements Forge {
     } catch {
       return null;
     }
-    const pr: any = Array.isArray(prs) ? prs[0] : undefined;
+    // `--head` matches on the branch name alone, so a fork can offer the same one.
+    const pr: any = Array.isArray(prs) ? prs.find((p: any) => !p.isCrossRepository) : undefined;
     if (!pr) {
       return null;
     }
@@ -286,7 +307,7 @@ export class GithubForge implements Forge {
     if (!v) {
       return null;
     }
-    return this.buildReview(v, await this.reviewComments(repo, String(pr.number)));
+    return this.withTrust(repo, this.buildReview(v, await this.reviewComments(repo, String(pr.number))));
   }
 
   async getReviewByIid(repo: RepoTarget, iid: string): Promise<ChangeRequestReview | null> {
@@ -294,7 +315,7 @@ export class GithubForge implements Forge {
     if (!v || v.number === undefined) {
       return null;
     }
-    return this.buildReview(v, await this.reviewComments(repo, String(v.number)));
+    return this.withTrust(repo, this.buildReview(v, await this.reviewComments(repo, String(v.number))));
   }
 
   async markDraft(repo: RepoTarget, iid: string): Promise<boolean> {
