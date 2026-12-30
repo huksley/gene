@@ -8,10 +8,12 @@
  * Patterns are combined per source ("linear" / "trello" / "gitlab" / "github"):
  *   - the agent marker (GENE_AGENT_MARKER) everywhere — self-generated comments are
  *     never a trigger (this is the same signal as `Comment.isAgent`);
- *   - built-ins (below): `!review` and `/review` everywhere, plus `Review` on Linear;
+ *   - built-ins (below): `!review` and `/review` everywhere, plus a comment that says
+ *     nothing but "Review" / "In Review" on Linear;
  *   - env: GITLAB_/GITHUB_/LINEAR_/TRELLO_IGNORE_COMMENTS — a comma-separated list,
- *     each item either a bare string (case-insensitive *substring* match) or a
- *     `/regexp/flags` literal (full regex test). Commas inside `/.../` are kept.
+ *     each item a `/regexp/flags` literal (full regex test; commas inside are kept), a
+ *     `!command` / `/command` (matched as a whole word, so not inside a URL), or any
+ *     other string (case-insensitive *substring* match).
  * Your env patterns add to the built-ins; they don't replace them.
  */
 
@@ -23,9 +25,9 @@ type CommentMatcher = (body: string) => boolean;
 /** Built-ins applied to every tracker and forge. */
 const COMMON_BUILTINS = ["!review", "/review"];
 
-/** Extra built-ins for a specific source (Linear's "...In Review" status chatter). */
+/** Extra built-ins for a specific source (Linear's bare "In Review" status chatter). */
 const SOURCE_BUILTINS: Record<string, string[]> = {
-  linear: ["Review"]
+  linear: ["/^\\W*(in )?review\\W*$/i"]
 };
 
 /** The raw env spec for a source, or undefined when unset. */
@@ -108,6 +110,11 @@ const compile = (source: string, token: string): CommentMatcher | null => {
       );
       return null;
     }
+  }
+  if (/^[!/]\w/.test(token)) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const command = new RegExp(`(?:^|\\s)${escaped}(?![\\w/-])`, "i");
+    return body => command.test(body);
   }
   const needle = token.toLowerCase();
   return body => body.toLowerCase().includes(needle);

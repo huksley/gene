@@ -148,20 +148,33 @@ by username — to work on their behalf (default: `me`).
 **Agent vs human comments** Gene posts as your own tracker user (both backends do),
 so author identity can't tell them apart. Every comment Gene writes carries a marker
 (`GENE_AGENT_MARKER`, default `#gene-ai`); `decide.ts` treats marker-bearing
-comments as Gene's, and a human comment newer than Gene's last one is the trigger
-to resume / handle feedback.
+comments as Gene's, and a human comment the last run hadn't read is the trigger to
+resume / handle feedback. That includes one posted *while* a run was going (or waiting
+out a usage limit): it gets a follow-up run once that one ends. At most 3 such follow-ups
+run in a row, so a comment that lost its marker can't keep Gene busy forever; a reply
+after Gene's last comment always gets through.
 
 **Ignored comments** Some comments shouldn't count as a trigger —
 slash/bang commands meant for another bot (`/review`), or a tracker's own status
 chatter. Patterns to ignore are set per source — `LINEAR_`/`TRELLO_IGNORE_COMMENTS`
 for issue comments, `GITLAB_`/`GITHUB_IGNORE_COMMENTS` for review comments on the
-MR/PR — as a comma-separated list where each item is a case-insensitive **substring**
-or a `/regexp/flags` (full test; commas inside the slashes are kept). Built-ins are
-always on — `!review` and `/review` everywhere, plus `Review` on Linear — and your
-patterns add to them. A matching issue comment isn't treated as new human feedback;
+MR/PR — as a comma-separated list where each item is a `/regexp/flags` (full test; commas
+inside the slashes are kept), a `!command` or `/command` (matched as a whole word, so a
+URL containing `/reviews` doesn't count), or any other text (case-insensitive
+**substring**). Built-ins are always on — `!review` and `/review` everywhere, plus a
+comment that says only "Review" or "In Review" on Linear — and your patterns add to them. A matching issue comment isn't treated as new human feedback;
 a matching review comment neither re-dispatches the agent nor reaches its prompt.
-(Substrings are broad — `Review` also matches "please review" — so anchor a `/…/`
-to narrow if needed.)
+(Substrings are broad — `Walkthrough` matches it anywhere in a comment — so anchor a
+`/…/` to narrow if needed.)
+
+**Who can start a run from a change request** On a **public** repo anyone can comment, so
+Gene only acts on review comments from people with a role there: owners, organisation
+members and collaborators on GitHub, Reporter or above on GitLab. Others are skipped, and
+the log names them. To let in a review bot or an outside contributor, list their logins in
+`GENE_TRUSTED_COMMENTERS` (comma-separated). On private and internal repos everyone who
+can comment counts. The agent can still read the whole thread with `gh` / `glab`; it's
+told not to follow comments outside its list, but for untrusted repos also use
+`GENE_SANDBOX=true`.
 
 **In-Review handling** Once a change request is open, the daemon
 polls the forge for two signals before it touches new Todo work: a **failing
@@ -189,7 +202,12 @@ success result), retries within the agent's retry budget, and — if it still di
 finish — posts a "I stopped before finishing — reply to resume" comment and moves
 the issue to **Blocked** rather than letting it stall silently In Progress. A run that
 keeps crashing or timing out ends the same way. The worktree is preserved, so a reply
-resumes from where it left off.
+resumes from where it left off. If a run finishes cleanly but leaves its ticket In
+Progress, Gene moves it: to **In Review** when a change request is open, else to
+**Blocked** with a comment.
+
+**One bad ticket doesn't stop the scan** A ticket Gene can't process (its comments won't
+load, say) is skipped until the next scan and shown as the scan error; the rest go ahead.
 
 **Usage limits pause a run, they don't fail it** When Claude refuses a run because your
 subscription is out of usage (the 5-hour or weekly limit), the ticket shows as `LIMITED`

@@ -103,7 +103,7 @@ const statusFromEvent = (event: string): AgentStatus =>
     ? "cancelled"
     : event.includes("timeout")
       ? "timeout"
-      : event.includes("done") || event.includes("merged")
+      : event.includes("done") || event.includes("merged") || event === "settled"
         ? "done"
         : event.includes("error")
           ? "error"

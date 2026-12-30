@@ -25,7 +25,7 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import logger from "./logger.ts";
 import { monitor } from "./monitor.ts";
 import { env, WATCHED_STATES, GENE_DIR, webUiAddress } from "./config.ts";
-import { decideAction, findMissingSections, type Action } from "./decide.ts";
+import { decideAction, findMissingSections, type Action, type CommentCursor } from "./decide.ts";
 import { tracker, findIssue } from "./tracker/index.ts";
 import type { Comment, Issue } from "./tracker/index.ts";
 import { resolveTarget, targetLabel, localPathFor, type RepoTarget } from "./repos.ts";
@@ -59,11 +59,13 @@ import { runCheck } from "./trigger/sandbox.ts";
 import { createHost } from "./trigger/host.ts";
 import { completeFinishedParents, isParentAwaitingChildren } from "./subcards.ts";
 import { dispatch as dispatchPluginEvent, setupPlugins } from "./plugins/index.ts";
-import { closeDb, findInterruptedRuns, findLimitedRuns, hasUnfinishedRun, lastDispatchAt, logEvent, readTokenTotal, readIssueLog } from "./db.ts";
+import { closeDb, findInterruptedRuns, findLimitedRuns, hasUnfinishedRun, lastDispatchAt, logEvent, readCommentCursor, readTokenTotal, readIssueLog, writeCommentCursor } from "./db.ts";
 import { stageIssueAttachments } from "./attachments.ts";
 import { isHeldByLiveProcess, listOwnedLocks, withLock } from "./lock.ts";
 import { resetIssue } from "./reset.ts";
 import { requestRetry, takeRetryRequest } from "./retry-request.ts";
+import { processEach, summarizeFailures } from "./scan.ts";
+import { settleFinishedRun } from "./settle.ts";
 import { forkIssue } from "./fork.ts";
 import { importLegacy } from "./import-legacy.ts";
 import { inSea, extractAssetTo, readVersion } from "./sea-assets.ts";
@@ -162,7 +164,7 @@ const postStartComment = async (issue: Issue, intent: CodingIntent): Promise<voi
   }
 };
 
-const postClarificationAndBlock = async (issue: Issue, missing: string[]): Promise<void> => {
+const postClarificationAndBlock = async (issue: Issue, comments: Comment[], missing: string[]): Promise<void> => {
   try {
     await tracker.postComment(issue, buildClarificationComment(missing));
   } catch (error) {
@@ -180,7 +182,28 @@ const postClarificationAndBlock = async (issue: Issue, missing: string[]): Promi
       error instanceof Error ? error.message : error
     );
   }
+  await markCommentsSeen(issue, comments);
   await record(issue, "clarification", `missing section(s): ${missing.join(", ")} → ${env.BLOCKED_STATE}`);
+};
+
+/** Note how far into the comments Gene has read, so one posted from here on is new (see decide.ts). */
+const markCommentsSeen = async (issue: Issue, comments: Comment[], lateFollowUps = 0): Promise<void> => {
+  if (env.DRY_RUN) return; // nothing acted on them
+  const seenAt = comments.reduce((newest, c) => (c.createdAt > newest ? c.createdAt : newest), "");
+  await writeCommentCursor(tracker.name, issue.identifier, { seenAt, lateFollowUps });
+};
+
+/** The ticket's comment cursor; an unreadable store reads as "none recorded". */
+const commentCursorOf = async (issue: Issue): Promise<CommentCursor | undefined> => {
+  try {
+    return await readCommentCursor(tracker.name, issue.identifier);
+  } catch (error) {
+    logger.warn(
+      `${logger.tag.flow} [${issue.identifier}] could not read which comments were handled:`,
+      error instanceof Error ? error.message : error
+    );
+    return undefined;
+  }
 };
 
 /** Most recent human-meaningful activity, used to debounce rapid edits/comments. */
@@ -379,8 +402,16 @@ const reportInFlight = (): void => {
  * Live spawns are fire-and-forget; the inFlight map prevents double-spawning.
  */
 const processIssue = async (issue: Issue): Promise<boolean> => {
+  // Its run is still going: a comment posted meanwhile gets its turn once that ends. Not
+  // "ongoing work" either — it already holds a slot, so it mustn't hold back Todo too.
+  if (inFlight.has(issue.id)) {
+    takeRetryRequest(issue.identifier);
+    logger.info(`${logger.tag.flow} [${issue.identifier}] already running in this daemon — skipping`);
+    return false;
+  }
   const comments = await tracker.getComments(issue);
-  const action = decideAction(issue, comments);
+  const cursor = await commentCursorOf(issue);
+  const action = decideAction(issue, comments, cursor);
   // An operator retry (`r` in the TUI) re-runs the agent in its existing worktree
   // without waiting for a new comment. A Todo issue is already about to be processed,
   // and a terminal / unwatched state has nothing to resume, so honour it only in the
@@ -412,7 +443,7 @@ const processIssue = async (issue: Issue): Promise<boolean> => {
   }
 
   if (!retry && action.kind === "ask-clarification") {
-    await postClarificationAndBlock(issue, action.missingSections);
+    await postClarificationAndBlock(issue, comments, action.missingSections);
     return true;
   }
 
@@ -431,7 +462,7 @@ const processIssue = async (issue: Issue): Promise<boolean> => {
 
   if (retry) {
     // At the cap dispatchAgent only defers, so keep the request for the next scan.
-    if (isAtConcurrencyCap() && !inFlight.has(issue.id)) {
+    if (isAtConcurrencyCap()) {
       requestRetry(issue.identifier, retryRequested);
     }
     return dispatchAgent(issue, comments, target, forge, "retry");
@@ -453,7 +484,10 @@ const processIssue = async (issue: Issue): Promise<boolean> => {
     return true;
   }
 
-  return dispatchAgent(issue, comments, target, forge, intent);
+  const late = "late" in action && action.late;
+  return dispatchAgent(issue, comments, target, forge, intent, {
+    lateFollowUps: late ? (cursor?.lateFollowUps ?? 0) + 1 : 0
+  });
 };
 
 /**
@@ -520,6 +554,8 @@ type DispatchExtras = {
   existing?: ExistingChangeRequest;
   /** Runs inside the lock, just before the agent spawns (e.g. advance the review cursor). */
   beforeSpawn?: () => Promise<void>;
+  /** Runs in a row started only by a comment posted during the previous one (decide.ts). */
+  lateFollowUps?: number;
 };
 
 /**
@@ -603,6 +639,7 @@ const dispatchAgent = async (
   const spawnPromise = withLock(issue.identifier, async () => {
     await postStartComment(issue, intent);
     await tracker.moveToState(issue, env.ACTIVE_STATE);
+    await markCommentsSeen(issue, comments, extras.lateFollowUps);
     // Advance any review cursor now we're committed to running, so a re-poll while
     // the agent works doesn't re-dispatch for the same CI failure / comment.
     if (extras.beforeSpawn) {
@@ -669,6 +706,9 @@ const dispatchAgent = async (
       }
       await enforceDraftMode(issue, comments, target, forge);
       await linkChangeRequest(issue, target, forge, workBranch);
+      if (result.exitCode === 0 && !stalled && !result.authFailure && !monitor.isCancelled(issue.identifier)) {
+        await settleTicket(issue, target, forge, workBranch);
+      }
     })
     .catch(async error => {
       const message = error instanceof Error ? error.message : String(error);
@@ -1075,6 +1115,13 @@ const dispatchProgram = async (
 /** `!gene` comments that already fired a program in this process, so one comment fires once. */
 const firedComments = new Set<string>();
 
+/** Tickets this scan cycle couldn't process ("CLOUD-1: why"), shown as the scan error. */
+let scanFailures: string[] = [];
+const noteScanFailure = (issue: Issue, message: string): void => {
+  scanFailures.push(`${issue.identifier}: ${message}`);
+  logger.error(`${logger.tag.flow} [${issue.identifier}] skipped this scan: ${message}`);
+};
+
 /**
  * One pass over the program tickets: register each row, decide, and act. Fetches
  * comments only when a decision needs them (a fire is pending, the ticket sits in
@@ -1086,8 +1133,8 @@ const scanPrograms = async (programs: Issue[]): Promise<void> => {
   if (env.PROGRAM_TRIGGERS) {
     await triggerScanner.scan(programs.filter(p => tracker.isAssignedToOwner(p)));
   }
-  for (const program of programs) {
-    if (!tracker.isAssignedToOwner(program)) continue;
+  await processEach(programs, async program => {
+    if (!tracker.isAssignedToOwner(program)) return false;
     monitor.setProgramRow(program.identifier, program.title, program.stateName, program.description);
 
     // A pending fire stays queued until the decision below: a restart's cancelled run that
@@ -1208,7 +1255,8 @@ const scanPrograms = async (programs: Issue[]): Promise<void> => {
         break;
       }
     }
-  }
+    return true;
+  }, noteScanFailure);
 };
 
 /**
@@ -1221,6 +1269,33 @@ const isStillActive = async (issue: Issue): Promise<boolean> => {
     return (await findIssue(issue.identifier))?.stateName === env.ACTIVE_STATE;
   } catch {
     return true;
+  }
+};
+
+/**
+ * Move a ticket whose run finished cleanly out of the active state if the agent left it
+ * there (settle.ts). Best-effort: an unreadable tracker leaves it as it is, since the
+ * agent most likely did move it.
+ */
+const settleTicket = async (issue: Issue, target: RepoTarget, forge: Forge, workBranch: string): Promise<void> => {
+  try {
+    const settled = await settleFinishedRun({
+      states: { active: env.ACTIVE_STATE, blocked: env.BLOCKED_STATE, review: env.REVIEW_STATE },
+      currentState: async () => (await findIssue(issue.identifier))?.stateName,
+      openChangeRequestUrl: async () =>
+        ((await findOpenChangeRequest(issue, target, forge)) ?? (await forge.getReviewStatus(target, workBranch)))?.url,
+      comment: body => tracker.postComment(issue, body),
+      move: state => tracker.moveToState(issue, state)
+    });
+    if (!settled) return;
+    monitor.setIssueState(issue.identifier, settled.to);
+    await record(issue, settled.to === env.BLOCKED_STATE ? "stalled" : "settled", `${settled.why} — moved to ${settled.to}`);
+    logger.info(`${logger.tag.flow} [${issue.identifier}] left in "${env.ACTIVE_STATE}" — ${settled.why}, moved to "${settled.to}"`);
+  } catch (error) {
+    logger.warn(
+      `${logger.tag.flow} [${issue.identifier}] could not check where the finished run left the ticket:`,
+      error instanceof Error ? error.message : error
+    );
   }
 };
 
@@ -1539,18 +1614,15 @@ const scanOnce = async (
   // Existing conversations take priority over new Todo work: drain In Progress +
   // Blocked, and check In-Review change requests (failing CI / new review comments),
   // before picking up anything new. A quiet In-Review issue is a no-op and doesn't defer.
-  let actionableCount = 0;
-  for (const issue of [...active, ...blocked, ...review]) {
+  const actionableCount = await processEach([...active, ...blocked, ...review], async issue => {
     // A Shape-B parent parked while its subcards run must not be re-dispatched by a
     // stray comment — the daemon completes it (below) once every subcard reaches Done.
     if (env.DONE_STATE && isParentAwaitingChildren(issue, mine, env.DONE_STATE)) {
       logger.info(`${logger.tag.flow} [${issue.identifier}] parent awaiting subcards — leaving parked`);
-      continue;
+      return false;
     }
-    if (await processIssue(issue)) {
-      actionableCount += 1;
-    }
-  }
+    return processIssue(issue);
+  }, noteScanFailure);
 
   // Auto-complete any parent whose subcards are now all Done. Runs every scan (even when
   // ongoing items defer the Todo scan below) over the list already fetched — no extra calls.
@@ -1563,9 +1635,7 @@ const scanOnce = async (
     return true;
   }
 
-  for (const issue of trigger) {
-    await processIssue(issue);
-  }
+  await processEach(trigger, processIssue, noteScanFailure);
   return true;
 };
 
@@ -1686,6 +1756,7 @@ let lastProgramIds: Set<string> | null = null;
  * found flag so callers keep the existing filtered-run behaviour.
  */
 const scanCycle = async (issueFilter?: string): Promise<boolean> => {
+  scanFailures = [];
   let programs: Issue[] = [];
   let listed = true;
   try {
@@ -1711,7 +1782,12 @@ const scanCycle = async (issueFilter?: string): Promise<boolean> => {
   } else {
     logger.info(`${logger.tag.flow} using the last known program set (${lastProgramIds.size}) for exclusion`);
   }
-  return scanOnce(issueFilter, lastProgramIds);
+  const found = await scanOnce(issueFilter, lastProgramIds);
+  const failed = summarizeFailures(scanFailures);
+  if (failed) {
+    monitor.scanFailed(failed);
+  }
+  return found;
 };
 
 const runForever = async (issueFilter?: string): Promise<void> => {
@@ -1978,6 +2054,8 @@ const main = async (): Promise<void> => {
     await triggerScanner.idle();
     // Close the Postgres pool, else its open sockets keep the process alive.
     await closeDb();
+    // The rest of the scan went ahead, but the caller should still see that part of it failed.
+    if (scanFailures.length > 0) process.exitCode = 1;
     return;
   }
 

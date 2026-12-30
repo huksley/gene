@@ -36,6 +36,7 @@ import path from "node:path";
 import { Pool } from "pg";
 import type { PGliteOptions } from "@electric-sql/pglite";
 import logger from "./logger.ts";
+import type { CommentCursor } from "./decide.ts";
 import { inSea, wasmAsset, blobAsset } from "./sea-assets.ts";
 
 /**
@@ -56,6 +57,17 @@ const SCHEMA = `
     handled_failed_sha  TEXT,
     handled_comment_at  TEXT,
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+  );
+
+  -- How far into a ticket's comments its last coding run had read when it started, so one
+  -- posted during the run is still new afterwards (see decide.ts CommentCursor).
+  CREATE TABLE IF NOT EXISTS comment_cursor (
+    tracker          TEXT NOT NULL,
+    identifier       TEXT NOT NULL,
+    seen_at          TEXT NOT NULL,
+    late_follow_ups  INTEGER NOT NULL DEFAULT 0,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tracker, identifier)
   );
 
   CREATE TABLE IF NOT EXISTS issue_log (
@@ -701,6 +713,28 @@ export const lastDispatchAt = async (tracker: string, identifier: string): Promi
   const at = res.rows[0]?.created_at;
   if (at === undefined) return null;
   return at instanceof Date ? at.toISOString() : new Date(at).toISOString();
+};
+
+/** How far into the ticket's comments its last coding run had read, or undefined when none recorded it. */
+export const readCommentCursor = async (tracker: string, identifier: string): Promise<CommentCursor | undefined> => {
+  const db = await getDb();
+  const res = await db.query<{ seen_at: string; late_follow_ups: number }>(
+    "SELECT seen_at, late_follow_ups FROM comment_cursor WHERE tracker = $1 AND identifier = $2",
+    [tracker, identifier]
+  );
+  const row = res.rows[0];
+  return row && { seenAt: row.seen_at, lateFollowUps: Number(row.late_follow_ups) };
+};
+
+export const writeCommentCursor = async (tracker: string, identifier: string, cursor: CommentCursor): Promise<void> => {
+  const db = await getDb();
+  await db.query(
+    `INSERT INTO comment_cursor (tracker, identifier, seen_at, late_follow_ups)
+       VALUES ($1, $2, $3, $4)
+     ON CONFLICT (tracker, identifier) DO UPDATE SET
+       seen_at = EXCLUDED.seen_at, late_follow_ups = EXCLUDED.late_follow_ups, updated_at = now()`,
+    [tracker, identifier, cursor.seenAt, cursor.lateFollowUps]
+  );
 };
 
 /**

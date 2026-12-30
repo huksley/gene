@@ -41,6 +41,7 @@ const NOTE_EVENTS = new Set([
   "run-notes-updated",
   "parent-complete",
   "stalled",
+  "settled",
   "agent-limited",
   "reset"
 ]);
