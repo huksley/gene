@@ -173,6 +173,10 @@ export const programLeadGlyph = (a: AgentState): { glyph: string; warn: boolean 
   return { glyph: t?.status === "ok" && t.armed !== false ? TRIGGER_GLYPH : PROGRAM_GLYPH, warn };
 };
 
+/** Smallest scroll change that brings one-line row `index` inside a `height`-row viewport. */
+export const scrollTopFor = (index: number, scrollTop: number, height: number): number =>
+  Math.max(0, Math.min(index, Math.max(scrollTop, index - height + 1)));
+
 /** One reusable table row: a full-width Box (for the highlight) wrapping one Text. */
 class Row {
   readonly box: BoxRenderable;
@@ -210,7 +214,7 @@ export class Dashboard {
 
   private renderer: CliRenderer;
   private tableHead: TextRenderable;
-  private rowsBox: BoxRenderable;
+  private rowsBox: ScrollBoxRenderable;
   private placeholder: TextRenderable;
   private logBox: ScrollBoxRenderable;
   private footer: TextRenderable;
@@ -219,6 +223,8 @@ export class Dashboard {
   private logLines: TextRenderable[] = [];
   private orderedIds: string[] = [];
   private logSeq = 0;
+  /** Selection + table height last scrolled into view; a change in either re-reveals the row. */
+  private revealed = { index: -1, height: 0 };
 
   constructor(renderer: CliRenderer) {
     this.renderer = renderer;
@@ -239,13 +245,16 @@ export class Dashboard {
     this.tableHead = new TextRenderable(renderer, { id: "gene-thead", content: TABLE_HEADER, fg: palette.muted, flexShrink: 0 });
     this.root.add(this.tableHead);
 
-    this.rowsBox = new BoxRenderable(renderer, {
+    this.rowsBox = new ScrollBoxRenderable(renderer, {
       id: "gene-rows",
       width: "100%",
       flexGrow: 1,
-      flexDirection: "column",
-      overflow: "hidden"
+      scrollY: true,
+      contentOptions: { flexDirection: "column" }
     });
+    // A click would otherwise focus the box, and it would then scroll on ↑↓ itself, on
+    // top of the controller moving the selection.
+    this.rowsBox.focusable = false;
     this.placeholder = new TextRenderable(renderer, {
       id: "gene-empty",
       content: "  No tasks yet — waiting for the next scan…",
@@ -295,7 +304,8 @@ export class Dashboard {
     this.orderedIds = sorted.map(a => a.id);
     this.placeholder.visible = sorted.length === 0;
 
-    const eventWidth = Math.max(10, width - 2 - FIXED_WIDTH);
+    // 2 columns of padding, plus 1 for the table's scrollbar.
+    const eventWidth = Math.max(10, width - 3 - FIXED_WIDTH);
     while (this.rows.length < sorted.length) {
       const row = new Row(this.renderer, this.rows.length);
       this.rowsBox.add(row.box);
@@ -310,6 +320,7 @@ export class Dashboard {
         this.rows[i].setVisible(false);
       }
     }
+    this.revealSelection(selectedIndex);
 
     // The `d` (hide-Done) toggle only appears when a Done state is configured — with
     // none, there's nothing to hide (see the filter above), so showing a dead toggle
@@ -319,6 +330,25 @@ export class Dashboard {
       : d.doneState
         ? t`${fg(palette.muted)("↑↓")} select  ${fg(palette.muted)("enter")} open  ${fg(palette.muted)("s")} sort:${fg(palette.text)(sortLabel(sort))}  ${fg(palette.muted)("d")} done:${fg(palette.text)(hideDone ? "hidden" : "shown")}  ${fg(palette.muted)("p")} pause:${fg(palette.text)(d.paused ? "on" : "off")}  ${fg(palette.muted)("r")} refresh  ${fg(palette.muted)("R")} remove  ${fg(palette.muted)("g")} fire  ${fg(palette.muted)("P")} prog:${fg(palette.text)(onlyPrograms ? "only" : "all")}  ${fg(palette.muted)("q")} quit`
         : t`${fg(palette.muted)("↑↓")} select  ${fg(palette.muted)("enter")} open  ${fg(palette.muted)("s")} sort:${fg(palette.text)(sortLabel(sort))}  ${fg(palette.muted)("p")} pause:${fg(palette.text)(d.paused ? "on" : "off")}  ${fg(palette.muted)("r")} refresh  ${fg(palette.muted)("R")} remove  ${fg(palette.muted)("g")} fire  ${fg(palette.muted)("P")} prog:${fg(palette.text)(onlyPrograms ? "only" : "all")}  ${fg(palette.muted)("q")} quit`;
+  }
+
+  /**
+   * Scroll the table just enough to show the selected row. Only acts when the selection
+   * or the table height changed, so the periodic repaint doesn't undo a mouse-wheel scroll.
+   */
+  private revealSelection(index: number): void {
+    const height = this.rowsBox.viewport.height;
+    if (index === this.revealed.index && height === this.revealed.height) {
+      return;
+    }
+    if (index >= 0) {
+      const target = scrollTopFor(index, this.rowsBox.scrollTop, height);
+      this.rowsBox.scrollTop = target;
+      if (this.rowsBox.scrollTop !== target) {
+        return; // Clamped: rows added this frame aren't laid out yet. Retry on the next one.
+      }
+    }
+    this.revealed = { index, height };
   }
 
   /** Append one log record to the bottom pane (sticky-scrolled to the tail). */
